@@ -1,0 +1,2 @@
+functions-framework==3.*
+newrelic>=10.0

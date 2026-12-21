@@ -1,0 +1,714 @@
+#!/usr/bin/env bash
+# =============================================================================================
+#  dep-update.sh - detect and update application dependencies across a repository / monorepo
+#
+#  Supports: Node.js, React, Angular (npm, Yarn 1, Yarn Berry, pnpm), Python (pip requirements,
+#  PEP 621 pyproject, Poetry, uv), Java Maven (incl. multi-module, mvnw), .NET (csproj/fsproj/
+#  vbproj, Central Package Management, packages.lock.json).
+#
+#  Safe by design:
+#   * DRY RUN IS THE DEFAULT - nothing in the repository changes without --apply
+#   * every update is resolved in a sandbox copy of the repository first; only the manifest and
+#     lock files that already existed are copied back, and only when the package manager accepted
+#     the change (no partial edits, no new files, nothing outside the application folder)
+#   * failing groups are retried dependency-by-dependency, so one incompatible package does not
+#     block the others; incompatible ones are reported as FAILED and left unchanged
+#   * install scripts are never executed (--ignore-scripts); lock files are updated in place
+#
+#  Run "dep-update.sh --help" for usage. Works with bash 3.2+ (macOS) and Linux.
+# =============================================================================================
+set -u
+set -o pipefail
+
+VERSION="1.0.0"
+SCRIPT_NAME="$(basename "$0")"
+
+# ---------------------------------------------------------------- defaults
+REPO="."
+LEVEL="minor"
+APPLY=false
+PLAN_ONLY=false
+ONLY=""
+INCLUDE=""
+EXCLUDE=""
+EXCLUDE_DEPS=""
+MAX_DEPTH=8
+REPORT_DIR=""
+RUN_TESTS=false
+VERIFY=true
+ALLOW_DIRTY=false
+ALLOW_FW_MAJOR=false
+GIT_BRANCH=""
+GIT_COMMIT=false
+COMMIT_MESSAGE=""
+JOBS=8
+CMD_TIMEOUT=900
+KEEP_WORK=false
+LIST_ONLY=false
+VERBOSE=false
+NO_COLOR=${NO_COLOR:-}
+MAVEN_VERSIONS_PLUGIN="${MAVEN_VERSIONS_PLUGIN:-org.codehaus.mojo:versions-maven-plugin:2.18.0}"
+PYTHON="${PYTHON:-python3}"
+
+usage() {
+  cat <<'USAGE'
+Usage: dep-update.sh [options] [REPOSITORY_PATH]
+
+Scans REPOSITORY_PATH (default: current directory) recursively, detects every application
+(Node.js / React / Angular / Python / Java Maven / .NET) and updates its dependencies with the
+application's own package manager. Dry run unless --apply is given.
+
+Update scope
+  -l, --level LEVEL         patch | minor | major (default: minor)
+                              patch  1.4.2 -> 1.4.9         (same major.minor)
+                              minor  1.4.2 -> 1.9.0         (same major; 0.x stays on 0.x.* - caret rules)
+                              major  1.4.2 -> 3.1.0         (Angular/React majors are held, see below)
+      --allow-framework-major  allow major upgrades of Angular (@angular/*) and React packages
+      --exclude-deps LIST   comma separated dependency names/globs never to update
+                            (e.g. "typescript,@types/*,com.fasterxml.*:*")
+
+Selection
+      --only LIST           node,python,maven,dotnet (default: all)
+      --include GLOBS       only applications whose folder matches (comma separated, e.g. "services/*")
+      --exclude GLOBS       skip applications whose folder matches (e.g. "legacy/*,examples/*")
+      --max-depth N         folder depth to scan (default: 8)
+
+Execution
+      --apply               write the updates to the repository (default: dry run)
+      --list                print the detected applications as JSON and exit (no changes, no network)
+      --plan-only           fastest preview: query registries only, do not run package managers
+                            (Node and Python; Maven/.NET always need their tool)
+      --no-verify           skip post-update verification (pip resolve, mvn dependency:resolve,
+                            dotnet restore is always required)
+      --test                run the application's tests in the sandbox after updating; failures
+                            mark the application FAILED and nothing is applied for it
+      --allow-dirty         allow --apply when manifest/lock files have uncommitted changes
+      --branch NAME         (with --apply) create/reset git branch NAME from the current HEAD first
+      --commit              (with --apply) commit the changed files (git)
+      --commit-message MSG  commit message (default: "chore(deps): <level> dependency updates")
+      --jobs N              parallel registry lookups (default: 8)
+      --timeout SECONDS     timeout per package-manager command (default: 900, needs timeout/gtimeout)
+
+Output
+      --report-dir DIR      where reports go (default: <repo>/dependency-update-reports/<run-id>)
+      --keep-work           keep the sandbox/work directory for troubleshooting
+  -v, --verbose             print package-manager output live
+      --no-color            plain output
+  -h, --help                this help
+      --version             print version
+
+Exit codes: 0 success (or nothing to do), 1 one or more updates/applications failed,
+            2 usage or prerequisite error, 130 interrupted.
+
+Examples
+  dep-update.sh ~/src/shop                       # dry run, minor updates, whole monorepo
+  dep-update.sh --level patch --apply .          # apply safe patch updates
+  dep-update.sh --only node,python --exclude "examples/*" --apply --test .
+  dep-update.sh --level major --exclude-deps "typescript" --report-dir /tmp/deps .
+  dep-update.sh --apply --branch security_version_fix_patch --commit .
+USAGE
+}
+
+# ---------------------------------------------------------------- output helpers
+if [[ -t 2 && -z "$NO_COLOR" ]]; then
+  C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'; C_BLU=$'\033[34m'; C_DIM=$'\033[2m'; C_B=$'\033[1m'; C_0=$'\033[0m'
+else
+  C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_DIM=""; C_B=""; C_0=""
+fi
+RUN_LOG=""
+_ts() { date '+%H:%M:%S'; }
+_log() { # level color message
+  local line
+  line="$(_ts) [$1] $3"
+  printf '%s%s%s\n' "$2" "$line" "$C_0" >&2
+  if [[ -n "$RUN_LOG" ]]; then printf '%s\n' "$line" >> "$RUN_LOG"; fi
+}
+info()  { _log INFO "" "$*"; }
+ok()    { _log " OK " "$C_GRN" "$*"; }
+warn()  { _log WARN "$C_YEL" "$*"; }
+error() { _log FAIL "$C_RED" "$*"; }
+step()  { _log "----" "$C_B$C_BLU" "$*"; }
+debug() { if [[ "$VERBOSE" == true ]]; then _log DBUG "$C_DIM" "$*"; fi; }
+fatal() { error "$*"; exit 2; }
+
+# ---------------------------------------------------------------- argument parsing
+need_arg() { [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || fatal "option $1 needs a value"; }
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -l|--level) need_arg "$@"; LEVEL="$2"; shift 2 ;;
+    --apply) APPLY=true; shift ;;
+    --dry-run) APPLY=false; shift ;;
+    --plan-only) PLAN_ONLY=true; shift ;;
+    --list) LIST_ONLY=true; shift ;;
+    --only) need_arg "$@"; ONLY="$2"; shift 2 ;;
+    --include) need_arg "$@"; INCLUDE="$2"; shift 2 ;;
+    --exclude) need_arg "$@"; EXCLUDE="$2"; shift 2 ;;
+    --exclude-deps) need_arg "$@"; EXCLUDE_DEPS="$2"; shift 2 ;;
+    --max-depth) need_arg "$@"; MAX_DEPTH="$2"; shift 2 ;;
+    --report-dir) need_arg "$@"; REPORT_DIR="$2"; shift 2 ;;
+    --test) RUN_TESTS=true; shift ;;
+    --no-verify) VERIFY=false; shift ;;
+    --allow-dirty) ALLOW_DIRTY=true; shift ;;
+    --allow-framework-major) ALLOW_FW_MAJOR=true; shift ;;
+    --branch) need_arg "$@"; GIT_BRANCH="$2"; shift 2 ;;
+    --commit) GIT_COMMIT=true; shift ;;
+    --commit-message) need_arg "$@"; COMMIT_MESSAGE="$2"; shift 2 ;;
+    --jobs) need_arg "$@"; JOBS="$2"; shift 2 ;;
+    --timeout) need_arg "$@"; CMD_TIMEOUT="$2"; shift 2 ;;
+    --keep-work) KEEP_WORK=true; shift ;;
+    -v|--verbose) VERBOSE=true; shift ;;
+    --no-color) C_RED=""; C_GRN=""; C_YEL=""; C_BLU=""; C_DIM=""; C_B=""; C_0=""; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --version) echo "$SCRIPT_NAME $VERSION"; exit 0 ;;
+    -*) usage >&2; fatal "unknown option: $1" ;;
+    *) REPO="$1"; shift ;;
+  esac
+done
+
+case "$LEVEL" in patch|minor|major) ;; *) fatal "--level must be patch, minor or major (got '$LEVEL')" ;; esac
+case "$MAX_DEPTH$JOBS$CMD_TIMEOUT" in *[!0-9]*) fatal "--max-depth, --jobs and --timeout must be numbers" ;; esac
+if [[ -n "$ONLY" ]]; then
+  _IFS="$IFS"; IFS=','
+  for t in $ONLY; do case "$t" in node|python|maven|dotnet) ;; *) IFS="$_IFS"; fatal "--only accepts node,python,maven,dotnet (got '$t')" ;; esac; done
+  IFS="$_IFS"
+fi
+if [[ "$APPLY" != true ]] && { [[ -n "$GIT_BRANCH" ]] || [[ "$GIT_COMMIT" == true ]]; }; then
+  fatal "--branch/--commit require --apply"
+fi
+[[ -d "$REPO" ]] || fatal "repository path not found: $REPO"
+REPO="$(cd "$REPO" && pwd -P)"
+
+# ---------------------------------------------------------------- prerequisites
+command -v "$PYTHON" >/dev/null 2>&1 || fatal "python3 (3.8+) is required (set PYTHON=/path/to/python3)"
+"$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' || fatal "python3 3.8+ is required"
+command -v tar >/dev/null 2>&1 || fatal "tar is required"
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN="timeout"; elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN="gtimeout"; fi
+HAS_GIT=false
+if command -v git >/dev/null 2>&1 && git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then HAS_GIT=true; fi
+if [[ "$GIT_COMMIT" == true || -n "$GIT_BRANCH" ]] && [[ "$HAS_GIT" != true ]]; then fatal "--branch/--commit need a git repository"; fi
+
+if [[ "$LIST_ONLY" == true ]]; then
+  _lw="$(mktemp -d "${TMPDIR:-/tmp}/dep-update.XXXXXX")" || fatal "mktemp failed"
+  sed -n '/^cat > "\$HELPER" <<.DEPHELPER_EOF.$/,/^DEPHELPER_EOF$/p' "$0" | sed '1d;$d' > "$_lw/dephelper.py"
+  "$PYTHON" "$_lw/dephelper.py" discover "$REPO" "$MAX_DEPTH" "$ONLY" "$INCLUDE" "$EXCLUDE"; _rc=$?
+  rm -rf "$_lw"; exit "$_rc"
+fi
+
+RUN_ID="$(date '+%Y%m%d-%H%M%S')"
+RUN_STARTED="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+[[ -n "$REPORT_DIR" ]] || REPORT_DIR="$REPO/dependency-update-reports/$RUN_ID"
+mkdir -p "$REPORT_DIR/apps" || fatal "cannot create report directory $REPORT_DIR"
+REPORT_DIR="$(cd "$REPORT_DIR" && pwd -P)"
+RUN_LOG="$REPORT_DIR/run.log"
+: > "$RUN_LOG"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/dep-update.XXXXXX")" || fatal "mktemp failed"
+SANDBOX="$WORK/sandbox"
+HELPER="$WORK/dephelper.py"
+cleanup() {
+  if [[ "$KEEP_WORK" == true ]]; then info "work directory kept: $WORK"; else rm -rf "$WORK"; fi
+}
+on_signal() { error "interrupted - the repository was not modified for unfinished applications"; cleanup; exit 130; }
+trap cleanup EXIT
+trap on_signal INT TERM
+
+# Reports inside the repository must never be committed by accident.
+case "$REPORT_DIR" in
+  "$REPO"/*) if [[ "$HAS_GIT" == true ]]; then
+      gitdir="$(git -C "$REPO" rev-parse --git-common-dir 2>/dev/null)"
+      case "$gitdir" in /*) ;; *) gitdir="$REPO/$gitdir" ;; esac
+      excl="$gitdir/info/exclude"
+      mkdir -p "$(dirname "$excl")" 2>/dev/null
+      grep -qx '/dependency-update-reports/' "$excl" 2>/dev/null || echo '/dependency-update-reports/' >> "$excl"
+    fi ;;
+esac
+
+# ---------------------------------------------------------------- embedded helper
+cat > "$HELPER" <<'DEPHELPER_EOF'
+@@DEPHELPER@@
+DEPHELPER_EOF
+helper() { "$PYTHON" "$HELPER" "$@"; }
+
+# Run a command with logging and optional timeout. run_cmd LOGFILE DIR cmd...
+run_cmd() {
+  local logf="$1" dir="$2"; shift 2
+  local rc
+  printf '\n$ (cd %s && %s)\n' "${dir#$WORK/}" "$*" >> "$logf"
+  debug "\$ $*"
+  if [[ "$VERBOSE" == true ]]; then
+    (cd "$dir" && if [[ -n "$TIMEOUT_BIN" ]]; then "$TIMEOUT_BIN" "$CMD_TIMEOUT" "$@"; else "$@"; fi) 2>&1 | tee -a "$logf" >&2
+    rc=${PIPESTATUS[0]}
+  else
+    (cd "$dir" && if [[ -n "$TIMEOUT_BIN" ]]; then "$TIMEOUT_BIN" "$CMD_TIMEOUT" "$@"; else "$@"; fi) >> "$logf" 2>&1
+    rc=$?
+  fi
+  printf '[exit %s]\n' "$rc" >> "$logf"
+  return "$rc"
+}
+last_error() { # last meaningful lines of a command log
+  grep -v '^[[:space:]]*$' "$1" | grep -v '^\[exit' | grep -iE 'err|fail|conflict|could not|cannot|unable|incompatible|not found|denied|ERESOLVE|because' \
+    | tail -n 3 | tr '\n' ' ' | cut -c1-400
+}
+
+# ---------------------------------------------------------------- sandbox
+# A copy of the repository without dependency/build output. Package managers only ever run here.
+make_sandbox() {
+  mkdir -p "$SANDBOX"
+  local excl=()
+  local d
+  for d in node_modules .git .venv venv .tox .nox __pycache__ target bin obj .gradle .next .nuxt .angular \
+           .cache coverage .pytest_cache .mypy_cache dependency-update-reports .pnpm-store; do
+    excl+=(--exclude="$d")
+  done
+  (cd "$REPO" && tar -cf - "${excl[@]}" .) | (cd "$SANDBOX" && tar -xf -) \
+    || fatal "could not create the sandbox copy of the repository"
+}
+
+# copy listed repo-relative files: copy_files FROM_ROOT TO_ROOT file...
+copy_files() {
+  local from="$1" to="$2" f; shift 2
+  for f in "$@"; do
+    if [[ -f "$from/$f" ]]; then mkdir -p "$(dirname "$to/$f")"; cp -p "$from/$f" "$to/$f"; fi
+  done
+}
+
+# ---------------------------------------------------------------- tool checks
+pm_tool() {
+  case "$1" in
+    npm) echo npm ;; pnpm) echo pnpm ;; yarn|yarn-berry) echo yarn ;; bun) echo bun ;;
+    pip) echo "$PYTHON" ;; poetry) echo poetry ;; uv) echo uv ;;
+    maven) echo mvn ;; maven-wrapper) echo "" ;; dotnet) echo dotnet ;; *) echo "" ;;
+  esac
+}
+
+# ---------------------------------------------------------------- lock refresh per package manager
+# refresh_lock PM APPDIR LOGFILE  -> 0 when the package manager accepted the manifest
+refresh_lock() {
+  local pm="$1" dir="$2" logf="$3"
+  case "$pm" in
+    npm)  run_cmd "$logf" "$dir" npm install --package-lock-only --ignore-scripts --no-audit --no-fund ;;
+    pnpm) run_cmd "$logf" "$dir" pnpm install --lockfile-only --ignore-scripts --no-frozen-lockfile ;;
+    yarn) run_cmd "$logf" "$dir" yarn install --ignore-scripts --non-interactive --no-progress --ignore-engines ;;
+    yarn-berry) YARN_ENABLE_IMMUTABLE_INSTALLS=false run_cmd "$logf" "$dir" yarn install --mode=update-lockfile ;;
+    poetry)
+      if grep -qE 'version 1\.' <<< "$(poetry --version 2>/dev/null)"; then
+        run_cmd "$logf" "$dir" poetry lock --no-update
+      else
+        run_cmd "$logf" "$dir" poetry lock
+      fi ;;
+    uv) run_cmd "$logf" "$dir" uv lock ;;
+    pip) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# pip_verify APP_JSON APPDIR LOGFILE -> resolves requirement files / PEP 621 deps without installing.
+# Runs in a throwaway virtualenv so "externally managed" system Pythons (PEP 668: Homebrew,
+# Debian/Ubuntu) are never touched and never block the check.
+PIP_CHECK=""   # path to the checker's python, "none" when unavailable
+pip_checker() {
+  if [[ -z "$PIP_CHECK" ]]; then
+    local venv="$WORK/pip-check-venv"
+    if "$PYTHON" -m venv "$venv" >> "$RUN_LOG" 2>&1 && [[ -x "$venv/bin/python" ]] \
+        && grep -q -- '--dry-run' <<< "$("$venv/bin/python" -m pip install --help 2>/dev/null)"; then
+      PIP_CHECK="$venv/bin/python"
+    else
+      PIP_CHECK=none
+      warn "pip resolution check unavailable (needs python3 -m venv and pip 22.2+); Python updates are not verified"
+    fi
+  fi
+  [[ "$PIP_CHECK" != none ]]
+}
+pip_verify() {
+  local appjson="$1" dir="$2" logf="$3" f rc=0
+  [[ "$VERIFY" == true ]] || return 0
+  pip_checker || { echo "pip resolution check unavailable: skipped" >> "$logf"; return 0; }
+  for f in $(helper_manifests "$appjson"); do
+    case "$f" in
+      *.txt|*.in)
+        grep -q -- '--hash' "$SANDBOX/$f" && continue
+        run_cmd "$logf" "$SANDBOX/$(dirname "$f")" "$PIP_CHECK" -m pip install --dry-run --ignore-installed --quiet \
+          --disable-pip-version-check -r "$(basename "$f")" || rc=1 ;;
+      *pyproject.toml)
+        local specs=()
+        while IFS= read -r line; do [[ -n "$line" ]] && specs+=("$line"); done < <(helper pip-reqs "$WORK/app.json" "$SANDBOX")
+        if [[ ${#specs[@]} -gt 0 ]]; then
+          run_cmd "$logf" "$dir" "$PIP_CHECK" -m pip install --dry-run --ignore-installed --quiet \
+            --disable-pip-version-check "${specs[@]}" || rc=1
+        fi ;;
+    esac
+  done
+  return $rc
+}
+helper_manifests() { "$PYTHON" -c 'import json,sys; print("\n".join(json.load(open(sys.argv[1]))["manifests"]))' "$1"; }
+
+# apply_set MODE(all|NAME) -> applies planned deps (all, or a single one) in the sandbox, two-phase
+#   phase 1 pins the exact target and lets the package manager lock it,
+#   phase 2 restores the original range operator (^, ~, >=) around the new version; the lock keeps it.
+apply_set() {
+  local which="$1" subset=""
+  [[ "$which" == all ]] || subset="$which"
+  case "$TECH" in
+    node|python)
+      if [[ "$PM" == pip ]]; then
+        helper rewrite "$WORK/app.json" "$SANDBOX" "$PLAN" final "$subset" >> "$CMDLOG" 2>&1 || return 1
+        pip_verify "$WORK/app.json" "$SANDBOX/$APATH" "$CMDLOG" || return 1
+        return 0
+      fi
+      helper rewrite "$WORK/app.json" "$SANDBOX" "$PLAN" exact "$subset" >> "$CMDLOG" 2>&1 || return 1
+      refresh_lock "$PM" "$SANDBOX/$APATH" "$CMDLOG" || return 1
+      helper rewrite "$WORK/app.json" "$SANDBOX" "$PLAN" final "$subset" >> "$CMDLOG" 2>&1 || return 1
+      if [[ "$PM" == yarn || "$PM" == yarn-berry ]]; then
+        helper yarn-rekey "$WORK/app.json" "$SANDBOX" "$PLAN" "$subset" >> "$CMDLOG" 2>&1 || return 1
+      fi
+      refresh_lock "$PM" "$SANDBOX/$APATH" "$CMDLOG" || return 1
+      ;;
+    dotnet)
+      helper rewrite "$WORK/app.json" "$SANDBOX" "$PLAN" final "$subset" >> "$CMDLOG" 2>&1 || return 1
+      dotnet_restore || return 1
+      ;;
+  esac
+  return 0
+}
+
+dotnet_restore() {
+  local p rc=0 extra=()
+  for p in $PROJECTS; do
+    extra=()
+    [[ -f "$SANDBOX/$(dirname "$p")/packages.lock.json" ]] && extra=(--force-evaluate)
+    run_cmd "$CMDLOG" "$SANDBOX/$(dirname "$p")" dotnet restore "$(basename "$p")" ${extra[@]+"${extra[@]}"} || rc=1
+  done
+  return $rc
+}
+
+# ---------------------------------------------------------------- tests (optional)
+run_tests() {
+  local dir="$SANDBOX/$APATH"
+  case "$TECH" in
+    node)
+      if ! "$PYTHON" -c 'import json,sys; s=json.load(open(sys.argv[1])).get("scripts",{}); sys.exit(0 if "test" in s and "no test specified" not in s["test"] else 1)' "$dir/package.json"; then
+        echo "no test script" >> "$CMDLOG"; return 0
+      fi
+      case "$PM" in
+        npm) run_cmd "$CMDLOG" "$dir" npm install --ignore-scripts --no-audit --no-fund && run_cmd "$CMDLOG" "$dir" npm test ;;
+        pnpm) run_cmd "$CMDLOG" "$dir" pnpm install --ignore-scripts --no-frozen-lockfile && run_cmd "$CMDLOG" "$dir" pnpm test ;;
+        yarn|yarn-berry) run_cmd "$CMDLOG" "$dir" yarn install --ignore-scripts && run_cmd "$CMDLOG" "$dir" yarn test ;;
+        *) return 0 ;;
+      esac ;;
+    python)
+      case "$PM" in
+        poetry) run_cmd "$CMDLOG" "$dir" poetry install --no-interaction && run_cmd "$CMDLOG" "$dir" poetry run pytest -q ;;
+        uv) run_cmd "$CMDLOG" "$dir" uv sync && run_cmd "$CMDLOG" "$dir" uv run pytest -q ;;
+        *) local venv="$WORK/venv-$APP_ID"
+           run_cmd "$CMDLOG" "$dir" "$PYTHON" -m venv "$venv" || return 1
+           local f
+           for f in $(helper_manifests "$WORK/app.json"); do
+             case "$f" in *.txt) run_cmd "$CMDLOG" "$SANDBOX/$(dirname "$f")" "$venv/bin/pip" install -q -r "$(basename "$f")" || return 1 ;; esac
+           done
+           run_cmd "$CMDLOG" "$dir" "$venv/bin/pip" install -q pytest && run_cmd "$CMDLOG" "$dir" "$venv/bin/python" -m pytest -q ;;
+      esac ;;
+    maven) run_cmd "$CMDLOG" "$dir" $MVN -B test ;;
+    dotnet) local p; for p in $PROJECTS; do run_cmd "$CMDLOG" "$SANDBOX/$(dirname "$p")" dotnet test "$(basename "$p")" || return 1; done ;;
+  esac
+}
+
+# ---------------------------------------------------------------- one application
+write_skip() { # status message
+  "$PYTHON" - "$WORK/app.json" "$RESULT" "$1" "$2" "$LEVEL" "$APPLY" <<'PY'
+import json, sys
+app = json.load(open(sys.argv[1]))
+app.update(status=sys.argv[3], error=sys.argv[4], deps=[], level=sys.argv[5], dry_run=sys.argv[6] != "true",
+           counts={"total": 0, "UPGRADE": 0, "PLANNED": 0, "SKIP": 0, "FAILED": 0, "up_to_date": 0})
+json.dump(app, open(sys.argv[2], "w"), indent=2)
+PY
+}
+
+process_app() {
+  local idx="$1"
+  helper app-json "$WORK/apps.json" "$idx" > "$WORK/app.json"
+  APP_ID="$(helper app-field "$WORK/apps.json" "$idx" id)"
+  TECH="$(helper app-field "$WORK/apps.json" "$idx" tech_group)"
+  PM="$(helper app-field "$WORK/apps.json" "$idx" package_manager)"
+  APATH="$(helper app-field "$WORK/apps.json" "$idx" path)"
+  local techname; techname="$(helper app-field "$WORK/apps.json" "$idx" technology)"
+  PROJECTS="$(helper app-field "$WORK/apps.json" "$idx" projects)"
+  local OUT="$REPORT_DIR/apps/$APP_ID"
+  mkdir -p "$OUT"
+  RESULT="$OUT/result.json"
+  CMDLOG="$OUT/commands.log"
+  PLAN="$WORK/plan-$APP_ID.json"
+  : > "$CMDLOG"
+  local started; started="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  local files; files="$(helper app-field "$WORK/apps.json" "$idx" manifests) $(helper app-field "$WORK/apps.json" "$idx" locks)"
+  # shellcheck disable=SC2206
+  local FILES=($files)
+
+  step "[$((idx + 1))/$APP_COUNT] $APATH  ($techname, $PM)"
+
+  # package manager available?
+  local tool; tool="$(pm_tool "$PM")"
+  if [[ "$PM" == maven-wrapper ]]; then
+    MVN="./mvnw"; [[ -x "$SANDBOX/$APATH/mvnw" ]] || MVN="sh ./mvnw"
+  else
+    MVN="mvn"
+  fi
+  if [[ "$PM" == bun ]]; then
+    write_skip SKIPPED "bun is not supported yet"; warn "bun is not supported - skipped"; finish_app "$started"; return
+  fi
+  if [[ -n "$tool" ]] && ! command -v "$tool" >/dev/null 2>&1; then
+    write_skip SKIPPED "$tool is not installed"
+    warn "$tool not installed - skipped"
+    finish_app "$started"; return
+  fi
+  if [[ "$TECH" == node ]] && ! command -v npm >/dev/null 2>&1; then
+    write_skip SKIPPED "npm is required for registry lookups"; warn "npm missing - skipped"; finish_app "$started"; return
+  fi
+
+  helper versions "$WORK/app.json" "$SANDBOX" "$WORK/before-$APP_ID.json" 2>>"$CMDLOG"
+  : > "$WORK/applied-$APP_ID"; : > "$WORK/failed-$APP_ID"
+
+  # ----------------------------------------------------------- plan
+  local planned=0
+  case "$TECH" in
+    node|python)
+      planned="$(helper plan "$WORK/app.json" "$SANDBOX" "$LEVEL" "$EXCLUDE_DEPS" "$ALLOW_FW_MAJOR" npm "$JOBS" "$PLAN" 2>>"$CMDLOG")" \
+        || { write_skip ERROR "planning failed: $(tail -n 2 "$CMDLOG" | tr '\n' ' ')"; error "planning failed"; finish_app "$started"; return; }
+      ;;
+    maven)
+      local flags=(-DgenerateBackupPoms=false -DprocessDependencyManagement=true -DprocessParent=false
+                   -DallowSnapshots=false "-Dmaven.version.ignore=(?i).*[-.](alpha|beta|rc|cr|m|milestone|snapshot|preview|ea|b)[-.]?[0-9]*.*")
+      case "$LEVEL" in
+        patch) flags+=(-DallowMajorUpdates=false -DallowMinorUpdates=false -DallowIncrementalUpdates=true) ;;
+        minor) flags+=(-DallowMajorUpdates=false -DallowMinorUpdates=true -DallowIncrementalUpdates=true) ;;
+        major) flags+=(-DallowMajorUpdates=true -DallowMinorUpdates=true -DallowIncrementalUpdates=true) ;;
+      esac
+      [[ -n "$EXCLUDE_DEPS" ]] && flags+=("-Dexcludes=$EXCLUDE_DEPS")
+      mkdir -p "$WORK/before-tree"; copy_files "$SANDBOX" "$WORK/before-tree" "${FILES[@]}"
+      if ! run_cmd "$CMDLOG" "$SANDBOX/$APATH" $MVN -B -ntp "${flags[@]}" \
+            "$MAVEN_VERSIONS_PLUGIN:update-properties" "$MAVEN_VERSIONS_PLUGIN:use-latest-versions"; then
+        copy_files "$REPO" "$SANDBOX" "${FILES[@]}"
+        write_skip ERROR "versions-maven-plugin failed: $(last_error "$CMDLOG")"; error "maven update failed"; finish_app "$started"; return
+      fi
+      planned="$(helper plan-diff "$WORK/app.json" "$WORK/before-tree" "$SANDBOX" maven "$PLAN" 2>>"$CMDLOG")"
+      rm -rf "$WORK/before-tree"
+      ;;
+    dotnet)
+      local p i=0 outs=()
+      local lvlflag=()
+      case "$LEVEL" in patch) lvlflag=(--highest-patch) ;; minor) lvlflag=(--highest-minor) ;; esac
+      for p in $PROJECTS; do
+        i=$((i + 1))
+        run_cmd "$CMDLOG" "$SANDBOX/$(dirname "$p")" dotnet restore "$(basename "$p")" || true
+        printf '\n$ dotnet list %s package --outdated %s --format json\n' "$p" "${lvlflag[*]+"${lvlflag[*]}"}" >> "$CMDLOG"
+        if (cd "$SANDBOX/$(dirname "$p")" && dotnet list "$(basename "$p")" package --outdated ${lvlflag[@]+"${lvlflag[@]}"} \
+              --format json --output-version 1) > "$WORK/outdated-$APP_ID-$i.json" 2>>"$CMDLOG"; then
+          outs+=("$WORK/outdated-$APP_ID-$i.json")
+        else
+          cat "$WORK/outdated-$APP_ID-$i.json" >> "$CMDLOG"
+        fi
+      done
+      if [[ ${#outs[@]} -eq 0 ]]; then
+        write_skip ERROR "dotnet list package --outdated failed (needs .NET SDK 7.0.200+ and a successful restore): $(last_error "$CMDLOG")"
+        error "dotnet outdated query failed"; finish_app "$started"; return
+      fi
+      planned="$(helper plan-dotnet "$WORK/app.json" "$SANDBOX" "$EXCLUDE_DEPS" "$PLAN" "${outs[@]}" 2>>"$CMDLOG")"
+      ;;
+  esac
+  cp "$PLAN" "$RESULT.tmp"
+  "$PYTHON" - "$WORK/app.json" "$RESULT.tmp" "$LEVEL" "$APPLY" <<'PY'
+import json, sys
+app = json.load(open(sys.argv[1])); plan = json.load(open(sys.argv[2]))
+app.update(deps=plan["deps"], level=sys.argv[3], dry_run=sys.argv[4] != "true")
+json.dump(app, open(sys.argv[2], "w"), indent=2)
+PY
+  mv "$RESULT.tmp" "$RESULT"
+  info "$planned update(s) planned"
+
+  # ----------------------------------------------------------- resolve / apply in sandbox
+  if [[ "$planned" -gt 0 && "$PLAN_ONLY" != true ]]; then
+    if [[ "$TECH" == maven ]]; then
+      # versions plugin already edited the sandbox poms; verify they resolve
+      if [[ "$VERIFY" == true ]] && ! run_cmd "$CMDLOG" "$SANDBOX/$APATH" $MVN -B -ntp -q -DskipTests dependency:resolve; then
+        local msg; msg="dependency resolution failed: $(last_error "$CMDLOG")"
+        helper planned-names "$PLAN" | while IFS= read -r n; do printf '%s\t%s\n' "$n" "$msg"; done > "$WORK/failed-$APP_ID"
+        copy_files "$REPO" "$SANDBOX" "${FILES[@]}"
+        error "$msg"
+      else
+        helper planned-names "$PLAN" > "$WORK/applied-$APP_ID"
+      fi
+    elif apply_set all; then
+      helper planned-names "$PLAN" > "$WORK/applied-$APP_ID"
+      ok "all planned updates resolved together"
+    else
+      warn "the package manager rejected the combined update - retrying one dependency at a time"
+      copy_files "$REPO" "$SANDBOX" "${FILES[@]}"
+      local name unit
+      while IFS= read -r unit; do
+        [[ -n "$unit" ]] || continue
+        name="$unit"
+        mkdir -p "$WORK/snap"; copy_files "$SANDBOX" "$WORK/snap" "${FILES[@]}"
+        local mark; mark="$(wc -l < "$CMDLOG")"
+        if apply_set "$unit"; then
+          tr ',' '\n' <<< "$unit" >> "$WORK/applied-$APP_ID"; ok "  $unit updated"
+        else
+          local msg n; msg="$(tail -n +"$((mark + 1))" "$CMDLOG" > "$WORK/seg.log"; last_error "$WORK/seg.log")"
+          for n in $(tr ',' ' ' <<< "$unit"); do
+            printf '%s\t%s\n' "$n" "${msg:-rejected by $PM (see commands.log)}" >> "$WORK/failed-$APP_ID"
+          done
+          copy_files "$WORK/snap" "$SANDBOX" "${FILES[@]}"
+          error "  $name failed: ${msg:-see commands.log}"
+        fi
+        rm -rf "$WORK/snap"
+      done < <(helper planned-units "$PLAN")
+      # leave the lock consistent with the final manifest
+      if [[ -s "$WORK/applied-$APP_ID" ]]; then refresh_lock "$PM" "$SANDBOX/$APATH" "$CMDLOG" || true; fi
+    fi
+    if [[ "$RUN_TESTS" == true && -s "$WORK/applied-$APP_ID" ]]; then
+      info "running tests in the sandbox"
+      if ! run_tests; then
+        local msg
+        msg="tests failed after update: $(last_error "$CMDLOG")"
+        while IFS= read -r n; do printf '%s\t%s\n' "$n" "$msg"; done < "$WORK/applied-$APP_ID" >> "$WORK/failed-$APP_ID"
+        : > "$WORK/applied-$APP_ID"
+        copy_files "$REPO" "$SANDBOX" "${FILES[@]}"
+        error "$msg"
+      else
+        ok "tests passed"
+      fi
+    fi
+  fi
+
+  helper versions "$WORK/app.json" "$SANDBOX" "$WORK/after-$APP_ID.json" 2>>"$CMDLOG"
+  local dry=true; [[ "$APPLY" == true ]] && dry=false
+  helper finalize "$RESULT" "$WORK/before-$APP_ID.json" "$WORK/after-$APP_ID.json" \
+    "$WORK/applied-$APP_ID" "$WORK/failed-$APP_ID" "$dry" 2>>"$CMDLOG"
+
+  # ----------------------------------------------------------- copy back (only pre-existing files)
+  local changed=()
+  if [[ -s "$WORK/applied-$APP_ID" ]]; then
+    local f
+    for f in "${FILES[@]}"; do
+      if [[ -f "$SANDBOX/$f" && -f "$REPO/$f" ]] && ! cmp -s "$SANDBOX/$f" "$REPO/$f"; then changed+=("$f"); fi
+    done
+    if [[ "$APPLY" == true && ${#changed[@]} -gt 0 ]]; then
+      copy_files "$SANDBOX" "$REPO" "${changed[@]}"
+      ok "applied: ${changed[*]}"
+    elif [[ ${#changed[@]} -gt 0 ]]; then
+      mkdir -p "$OUT/diff"
+      for f in "${changed[@]}"; do
+        diff -u "$REPO/$f" "$SANDBOX/$f" --label "a/$f" --label "b/$f" >> "$OUT/changes.diff" 2>/dev/null
+      done
+      info "dry run: would change ${changed[*]} (see $(basename "$OUT")/changes.diff)"
+      rmdir "$OUT/diff" 2>/dev/null
+    fi
+  fi
+  "$PYTHON" - "$RESULT" "$started" "${changed[@]+"${changed[@]}"}" <<'PY'
+import json, sys, datetime
+r = json.load(open(sys.argv[1]))
+r["started"] = sys.argv[2]
+r["finished"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+r["changed_files"] = sys.argv[3:]
+json.dump(r, open(sys.argv[1], "w"), indent=2)
+PY
+  local st; st="$("$PYTHON" -c 'import json,sys; r=json.load(open(sys.argv[1])); c=r["counts"]; print("%s %s %s %s" % (r["status"], c["UPGRADE"] or c["PLANNED"], c["FAILED"], c["SKIP"]))' "$RESULT")"
+  set -- $st
+  case "$1" in
+    SUCCESS|DRY_RUN|NO_CHANGES) ok "$APATH: $1 (changes=$2 failed=$3 skipped=$4)" ;;
+    *) error "$APATH: $1 (changes=$2 failed=$3 skipped=$4)" ;;
+  esac
+}
+
+finish_app() {
+  "$PYTHON" - "$RESULT" "$1" <<'PY'
+import json, sys, datetime
+r = json.load(open(sys.argv[1])); r["started"] = sys.argv[2]
+r["finished"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"); r.setdefault("changed_files", [])
+json.dump(r, open(sys.argv[1], "w"), indent=2)
+PY
+}
+
+# =============================================================================================
+# main
+# =============================================================================================
+step "dep-update $VERSION  repo=$REPO  level=$LEVEL  mode=$([[ "$APPLY" == true ]] && echo apply || echo dry-run)$([[ "$PLAN_ONLY" == true ]] && echo ' (plan-only)')"
+info "reports: $REPORT_DIR"
+
+helper discover "$REPO" "$MAX_DEPTH" "$ONLY" "$INCLUDE" "$EXCLUDE" > "$WORK/apps.json" || fatal "repository scan failed"
+APP_COUNT="$("$PYTHON" -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["apps"]))' "$WORK/apps.json")"
+"$PYTHON" - "$WORK/apps.json" <<'PY' >&2
+import json, sys
+d = json.load(open(sys.argv[1]))
+for a in d["apps"]:
+    extra = ("  [" + "; ".join(a["notes"]) + "]") if a.get("notes") else ""
+    print("        found %-40s %-12s %-14s %s%s" % (a["path"], a["technology"], a["package_manager"], ", ".join(a["manifests"][:3]) + (" ..." if len(a["manifests"]) > 3 else ""), extra))
+for u in d["unsupported"]:
+    print("        note  %-40s %-12s not supported, left untouched (%s)" % (u["path"], u["technology"], u["file"]))
+PY
+cp "$WORK/apps.json" "$REPORT_DIR/applications.json"
+if [[ "$APP_COUNT" -eq 0 ]]; then
+  warn "no supported applications found under $REPO"
+fi
+
+# Refuse to overwrite uncommitted work.
+if [[ "$APPLY" == true && "$HAS_GIT" == true && "$ALLOW_DIRTY" != true && "$APP_COUNT" -gt 0 ]]; then
+  all_files="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(f for a in d["apps"] for f in a["manifests"]+a["locks"]))' "$WORK/apps.json")"
+  dirty=""
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    if [[ -n "$(git -C "$REPO" status --porcelain -- "$f" 2>/dev/null)" ]]; then dirty="$dirty $f"; fi
+  done <<< "$all_files"
+  [[ -z "$dirty" ]] || fatal "uncommitted changes in:$dirty  (commit/stash them or use --allow-dirty)"
+fi
+if [[ -n "$GIT_BRANCH" ]]; then
+  git -C "$REPO" checkout -B "$GIT_BRANCH" >> "$RUN_LOG" 2>&1 || fatal "could not create branch $GIT_BRANCH"
+  info "working on branch $GIT_BRANCH"
+fi
+
+make_sandbox
+i=0
+while [[ "$i" -lt "$APP_COUNT" ]]; do
+  process_app "$i" || { error "unexpected error while processing application $i"; }
+  i=$((i + 1))
+done
+
+# ---------------------------------------------------------------- summary
+"$PYTHON" - "$WORK/apps.json" "$REPORT_DIR/meta.json" "$REPO" "$RUN_ID" "$LEVEL" "$APPLY" "$PLAN_ONLY" "$VERSION" "$RUN_STARTED" <<'PY'
+import json, sys, datetime, platform
+d = json.load(open(sys.argv[1]))
+meta = {"repo": sys.argv[3], "run_id": sys.argv[4], "level": sys.argv[5], "dry_run": sys.argv[6] != "true",
+        "plan_only": sys.argv[7] == "true", "tool_version": sys.argv[8], "host": platform.node(),
+        "started": sys.argv[9], "unsupported": d["unsupported"]}
+json.dump(meta, open(sys.argv[2], "w"), indent=2)
+PY
+OVERALL="$(helper report "$REPORT_DIR" "$REPORT_DIR/meta.json")"
+rm -f "$REPORT_DIR/meta.json"
+
+if [[ "$GIT_COMMIT" == true ]]; then
+  changed_all="$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); print("\n".join(f for a in d["applications"] for f in (a.get("changed_files") or [])))' "$REPORT_DIR/summary.json")"
+  if [[ -n "$changed_all" ]]; then
+    while IFS= read -r f; do git -C "$REPO" add -- "$f"; done <<< "$changed_all"
+    git -C "$REPO" commit -q -m "${COMMIT_MESSAGE:-chore(deps): $LEVEL dependency updates}" \
+      -m "Generated by dep-update.sh $VERSION (run $RUN_ID). See dependency-update-reports/$RUN_ID/summary.md." >> "$RUN_LOG" 2>&1 \
+      && ok "committed $(echo "$changed_all" | wc -l | tr -d ' ') file(s) on $(git -C "$REPO" rev-parse --abbrev-ref HEAD)" \
+      || error "git commit failed (see run.log)"
+  else
+    info "nothing to commit"
+  fi
+fi
+
+echo >&2
+sed -n '1,9p' "$REPORT_DIR/summary.txt" >&2
+"$PYTHON" - "$REPORT_DIR/summary.json" <<'PY' >&2
+import json, sys
+d = json.load(open(sys.argv[1]))
+for a in d["applications"]:
+    c = a.get("counts") or {}
+    print("  %-14s %-40s %-12s %-12s changes=%-3s failed=%-3s skipped=%s" % (
+        a["status"], a["path"], a["technology"], a["package_manager"], c.get("UPGRADE") or c.get("PLANNED") or 0,
+        c.get("FAILED", 0), c.get("SKIP", 0)))
+PY
+echo >&2
+info "full report: $REPORT_DIR/summary.txt  (also summary.md, summary.json, dependencies.csv, apps/*/report.txt)"
+[[ "$APPLY" == true ]] || info "dry run - the repository was not modified. Re-run with --apply to write the changes."
+[[ "$OVERALL" == SUCCESS ]] && exit 0 || exit 1

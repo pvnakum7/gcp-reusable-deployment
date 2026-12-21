@@ -1,0 +1,37 @@
+name: rollback
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: environment to roll back
+        type: choice
+        options: [non-production, production]
+        required: true
+      revision:
+        description: revision to restore (empty = the previous ready revision)
+        type: string
+        default: ""
+      reason:
+        description: why (shown in the run summary)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  rollback:
+    uses: acme-org/central-patch-deploy/.github/workflows/reusable-rollback.yml@main
+    with:
+      central_repository: acme-org/central-patch-deploy
+      environment: ${{ inputs.environment }}
+      revision: ${{ inputs.revision }}
+      reason: ${{ inputs.reason }}
+    secrets:
+      ACS_HOST: ${{ secrets.ACS_HOST }}
+      ACS_KEY: ${{ secrets.ACS_KEY }}
+      ACS_FROM: ${{ secrets.ACS_FROM }}
+      CDP_APP_ID: ${{ secrets.CDP_APP_ID }}
+      CDP_APP_PRIVATE_KEY: ${{ secrets.CDP_APP_PRIVATE_KEY }}

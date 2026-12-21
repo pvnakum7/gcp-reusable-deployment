@@ -1,0 +1,4 @@
+repository_name,repository_owner,repository_url,default_branch,level,only,include,exclude,exclude_deps,run_tests,reviewers,poc_name,poc_email,mail_cc,enabled
+Repo-2,acme-org,https://github.com/acme-org/Repo-2.git,main,,,,,,true,orders-lead,Asha Patel,asha.patel@acme.example,orders-team@acme.example;qa-team@acme.example,true
+Repo-3,acme-org,https://github.com/acme-org/Repo-3.git,master,patch,,services/*,legacy/*,typescript;@types/*,false,,Rahul Mehta,rahul.mehta@acme.example,,true
+Repo-4,acme-org,,auto,,node,,,,false,,Neha Shah,neha.shah@acme.example,neha.shah@acme.example,false

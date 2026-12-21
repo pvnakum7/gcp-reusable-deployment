@@ -1,0 +1,35 @@
+# Deploys this Cloud Function (gen2) through the central deployment platform.
+#   develop -> non-production, main -> production (approval), pull_request -> tests only
+name: deploy
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    uses: acme-org/central-patch-deploy/.github/workflows/reusable-deploy.yml@main
+    with:
+      central_repository: acme-org/central-patch-deploy
+      source_dir: .
+      python_version: "3.12"
+      test_command: pip install -r requirements.txt -r requirements-dev.txt && pytest -q
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets:
+      NEW_RELIC_API_KEY: ${{ secrets.NEW_RELIC_API_KEY }}
+      ACS_HOST: ${{ secrets.ACS_HOST }}
+      ACS_KEY: ${{ secrets.ACS_KEY }}
+      ACS_FROM: ${{ secrets.ACS_FROM }}
+      CDP_APP_ID: ${{ secrets.CDP_APP_ID }}
+      CDP_APP_PRIVATE_KEY: ${{ secrets.CDP_APP_PRIVATE_KEY }}

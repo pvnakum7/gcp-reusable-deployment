@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Test double for Maven + versions-maven-plugin. Edits poms like use-latest-versions /
+update-properties would, honouring allowMajor/MinorUpdates. Logs every call to $STUB_LOG."""
+import os, re, sys, glob
+args = sys.argv[1:]
+open(os.environ.get("STUB_LOG", "/dev/null"), "a").write("mvn " + " ".join(args) + "\n")
+props = dict(a[2:].split("=", 1) for a in args if a.startswith("-D") and "=" in a)
+CATALOG = {  # artifact -> {level: version}
+    "jackson": {"patch": "2.12.7", "minor": "2.18.2", "major": "2.18.2"},
+    "guava": {"patch": "30.1.1-jre", "minor": "30.1.1-jre", "major": "33.4.0-jre"},
+    "commons-lang3": {"patch": "3.11", "minor": "3.17.0", "major": "3.17.0"},
+}
+if any(a.endswith(":use-latest-versions") or a.endswith(":update-properties") for a in args):
+    if os.environ.get("STUB_MVN_FAIL_PLUGIN"):
+        print("[ERROR] Failed to execute goal versions:use-latest-versions: network down"); sys.exit(1)
+    level = "major" if props.get("allowMajorUpdates") == "true" else ("minor" if props.get("allowMinorUpdates") == "true" else "patch")
+    excludes = props.get("excludes", "")
+    for pom in glob.glob("**/pom.xml", recursive=True):
+        s = open(pom).read()
+        if "jackson" not in excludes:
+            s = re.sub(r"<jackson.version>[^<]+</jackson.version>", "<jackson.version>%s</jackson.version>" % CATALOG["jackson"][level], s)
+        for art in ("guava", "commons-lang3"):
+            if art in excludes:
+                continue
+            s = re.sub(r"(<artifactId>%s</artifactId>\s*<version>)[^<$]+(</version>)" % art,
+                       lambda m: m.group(1) + CATALOG[art][level] + m.group(2), s)
+        open(pom, "w").write(s)
+    print("[INFO] BUILD SUCCESS"); sys.exit(0)
+if "dependency:resolve" in args:
+    if os.environ.get("STUB_MVN_FAIL_RESOLVE"):
+        print("[ERROR] Failed to execute goal dependency:resolve: Could not resolve dependencies: guava:33.4.0-jre conflict"); sys.exit(1)
+    print("[INFO] BUILD SUCCESS"); sys.exit(0)
+if "test" in args:
+    print("[INFO] Tests run: 3, Failures: 0"); sys.exit(0)
+print("[ERROR] stub: unsupported mvn call"); sys.exit(1)

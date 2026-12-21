@@ -1,0 +1,185 @@
+# Reusable manual rollback: moves 100% of traffic to an earlier revision of a Cloud Run
+# service or 2nd-gen Cloud Function. Uses the same GitHub Environment approval as deploys.
+name: reusable-rollback
+
+on:
+  workflow_call:
+    inputs:
+      central_repository:
+        type: string
+        required: true
+      central_ref:
+        type: string
+        default: main
+      environment:
+        description: production | non-production
+        type: string
+        required: true
+      app_name:
+        type: string
+        default: ""
+      revision:
+        description: revision to restore; empty = the newest ready revision before the current one
+        type: string
+        default: ""
+      reason:
+        type: string
+        default: ""
+      dry_run:
+        type: boolean
+        default: false
+    secrets:
+      ACS_HOST:
+        required: false
+      ACS_KEY:
+        required: false
+      ACS_FROM:
+        required: false
+      CDP_APP_ID:
+        required: false
+      CDP_APP_PRIVATE_KEY:
+        required: false
+      CDP_CENTRAL_READ_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HAS_APP: ${{ secrets.CDP_APP_ID != '' && secrets.CDP_APP_PRIVATE_KEY != '' }}
+    outputs:
+      matched: ${{ steps.target.outputs.matched }}
+      app_name: ${{ steps.target.outputs.app_name }}
+      environment: ${{ steps.target.outputs.environment }}
+      github_environment: ${{ steps.target.outputs.github_environment }}
+      concurrency_key: ${{ steps.target.outputs.concurrency_key }}
+      central_sha: ${{ steps.central.outputs.sha }}
+    steps:
+      - id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.central_repository }}
+          ref: ${{ inputs.central_ref }}
+          path: .cdp
+          token: ${{ steps.app.outputs.token || secrets.CDP_CENTRAL_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - id: central
+        run: echo "sha=$(git -C .cdp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: target
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          python3 .cdp/deploy/resolve_target.py --sheet .cdp/config/deploy-targets.csv --any-branch \
+            --event workflow_dispatch --environment "$TARGET_ENVIRONMENT" --app-name "$APP_NAME" --github-output
+      - name: Fail when nothing matched
+        if: steps.target.outputs.matched != 'true'
+        env:
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          echo "::error::no ${TARGET_ENVIRONMENT} target for ${GITHUB_REPOSITORY} in the deploy targets sheet"
+          exit 1
+
+  rollback:
+    name: Roll back ${{ needs.resolve.outputs.app_name }} (${{ needs.resolve.outputs.environment }})
+    needs: resolve
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: ${{ needs.resolve.outputs.github_environment }}
+    concurrency:
+      group: ${{ needs.resolve.outputs.concurrency_key }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_APP: ${{ secrets.CDP_APP_ID != '' && secrets.CDP_APP_PRIVATE_KEY != '' }}
+      CDP_TARGET_ENV: ${{ github.workspace }}/target.env
+      CDP_DRY_RUN: ${{ inputs.dry_run }}
+      IS_ROLLBACK: "true"
+    steps:
+      - id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.central_repository }}
+          ref: ${{ needs.resolve.outputs.central_sha }}
+          path: .cdp
+          token: ${{ steps.app.outputs.token || secrets.CDP_CENTRAL_READ_TOKEN || github.token }}
+          persist-credentials: false
+      - name: Load target
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          TARGET_ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          python3 .cdp/deploy/resolve_target.py --sheet .cdp/config/deploy-targets.csv --any-branch \
+            --event workflow_dispatch --environment "$TARGET_ENVIRONMENT" --app-name "$APP_NAME" \
+            --env-file "$CDP_TARGET_ENV" > /dev/null
+          # shellcheck disable=SC1090
+          . "$CDP_TARGET_ENV"
+          echo "WIF_PROVIDER=$CDP_WIF_PROVIDER" >> "$GITHUB_ENV"
+          echo "DEPLOYER_SA=$CDP_DEPLOYER_SERVICE_ACCOUNT" >> "$GITHUB_ENV"
+      - uses: google-github-actions/auth@v2
+        if: inputs.dry_run != true
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+      - uses: google-github-actions/setup-gcloud@v2
+        if: inputs.dry_run != true
+      - name: Roll back traffic
+        id: rollback
+        env:
+          ROLLBACK_REVISION: ${{ inputs.revision }}
+        run: bash .cdp/deploy/rollback.sh
+      - name: Report
+        if: always()
+        continue-on-error: true
+        env:
+          DEPLOY_OUTCOME: ${{ steps.rollback.outcome }}
+          NEW_REVISION: ${{ steps.rollback.outputs.revision }}
+          ROLLBACK_FROM: ${{ steps.rollback.outputs.from_revision }}
+          SERVICE_URL: ${{ steps.rollback.outputs.service_url }}
+        run: python3 .cdp/deploy/report.py --phase finish
+      - name: E-mail notification (Azure Communication Services)
+        if: always()
+        continue-on-error: true
+        env:
+          ACS_HOST: ${{ secrets.ACS_HOST }}
+          ACS_KEY: ${{ secrets.ACS_KEY }}
+          ACS_FROM: ${{ secrets.ACS_FROM }}
+        run: |
+          if [ -z "$ACS_HOST" ] || [ ! -f deployment-record.json ]; then echo "no rollback e-mail"; exit 0; fi
+          python3 .cdp/scripts/notify.py --email-config .cdp/config/email-config.json --ledger "$RUNNER_TEMP/email-ledger.json" \
+            deployment --record deployment-record.json --target "$CDP_TARGET_ENV"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rollback-record-${{ needs.resolve.outputs.app_name }}-${{ needs.resolve.outputs.environment }}-${{ github.run_attempt }}
+          path: deployment-record.json
+          if-no-files-found: ignore
+      - name: Summary
+        if: always()
+        env:
+          FROM: ${{ steps.rollback.outputs.from_revision }}
+          TO: ${{ steps.rollback.outputs.revision }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          echo "### Rollback: \`${FROM:-?}\` -> \`${TO:-?}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Reason: ${REASON:-not given}" >> "$GITHUB_STEP_SUMMARY"

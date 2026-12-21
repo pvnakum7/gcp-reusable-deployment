@@ -1,0 +1,222 @@
+# Central dependency / security patch pipeline for every repository in config/repositories.csv.
+#
+#   prepare   validate the inventory + e-mail config, check every repository is reachable, build the matrix
+#   patch     one job per repository (parallel): clone main/master -> dep-update -> security_version_fix_patch
+#             -> one pull request (created or updated) -> repository report -> POC e-mail (+ failure e-mail)
+#   report    consolidated TXT + Excel + ZIP -> manager / lead e-mail -> artifacts
+#
+# The pull request triggers each repository's own build / unit test / coverage / SonarQube checks.
+# After approval and merge, the repository's deploy workflow (reusable-deploy.yml) deploys it.
+# Re-running the workflow (or failed jobs) never duplicates branches, pull requests or e-mails.
+name: central-patch
+
+on:
+  schedule:
+    - cron: "17 21 * * 0"    # Mondays 02:47 IST (Sunday 21:17 UTC)
+  workflow_dispatch:
+    inputs:
+      level:
+        description: update level
+        type: choice
+        options: [patch, minor, major]
+        default: minor
+      repositories:
+        description: comma separated repository names (empty = all enabled)
+        type: string
+        default: ""
+      dry_run:
+        description: report only - no branch, no pull request
+        type: boolean
+        default: false
+      send_emails:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: central-patch
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Kolkata                  # dates in report names / e-mails (DD-MM-YYYY)
+  LEVEL: ${{ inputs.level || 'minor' }}
+  DRY_RUN: ${{ inputs.dry_run || false }}
+  SEND_EMAILS: ${{ github.event_name == 'schedule' || inputs.send_emails }}
+  PATCH_EXECUTION_ID: ${{ github.run_id }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      repos: ${{ steps.matrix.outputs.repos }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: GitHub App token (all repositories the app is installed on)
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      - name: Validate repositories.csv and email-config.json (incl. repository availability)
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: python3 scripts/patch_config.py validate --check-remote
+      - name: Build matrix
+        id: matrix
+        env:
+          ONLY: ${{ inputs.repositories }}
+        run: echo "repos=$(python3 scripts/patch_config.py matrix --only "$ONLY")" >> "$GITHUB_OUTPUT"
+
+  patch:
+    needs: prepare
+    if: needs.prepare.outputs.repos != '[]'
+    name: patch ${{ matrix.repo }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        repo: ${{ fromJSON(needs.prepare.outputs.repos) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: GitHub App token
+        id: app
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+      # Toolchains for every supported technology (dep-update skips what a repository does not use).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: corepack enable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pipx install poetry && pipx install uv
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Patch ${{ matrix.repo }}
+        id: patch
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ matrix.repo }}
+          GIT_AUTHOR_NAME: auto-patch-script-user
+          GIT_AUTHOR_EMAIL: auto-patch-script-user@users.noreply.github.com
+          INPUT_LEVEL: ${{ inputs.level }}
+        run: |
+          args=(--repo "$REPO" --out output)
+          [ -n "$INPUT_LEVEL" ] && args+=(--level "$LEVEL")
+          [ "$DRY_RUN" = true ] && args+=(--dry-run)
+          set +e
+          bash scripts/patch-repo.sh "${args[@]}"
+          echo "rc=$?" >> "$GITHUB_OUTPUT"
+          true
+      - name: Previous e-mail ledger of this repository (re-runs must not e-mail twice)
+        if: always() && env.SEND_EMAILS == 'true'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: patch-${{ matrix.repo }}
+          path: previous
+      - name: E-mail repository POC
+        if: always() && env.SEND_EMAILS == 'true'
+        env:
+          ACS_HOST: ${{ secrets.ACS_HOST }}
+          ACS_KEY: ${{ secrets.ACS_KEY }}
+          ACS_FROM: ${{ secrets.ACS_FROM }}
+          REPO: ${{ matrix.repo }}
+        run: |
+          [ -f "output/results/$REPO.json" ] || { echo "no result file"; exit 0; }
+          [ -f "previous/email-ledger-$REPO.json" ] && cp "previous/email-ledger-$REPO.json" "output/email-ledger-$REPO.json"
+          python3 scripts/notify.py --ledger "output/email-ledger-$REPO.json" repo --result "output/results/$REPO.json"
+      - name: Job summary
+        if: always()
+        env:
+          REPO: ${{ matrix.repo }}
+        run: |
+          f="output/reports/$REPO/dep-update/summary.md"
+          [ -f "$f" ] && cat "$f" >> "$GITHUB_STEP_SUMMARY" || echo "no dependency report for $REPO" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: patch-${{ matrix.repo }}
+          path: |
+            output/results/${{ matrix.repo }}.json
+            output/reports/${{ matrix.repo }}/
+            output/email-ledger-${{ matrix.repo }}.json
+          if-no-files-found: warn
+          retention-days: 90
+          overwrite: true
+      - name: Fail the job when the repository failed
+        if: steps.patch.outputs.rc != '0'
+        run: exit 1
+
+  report:
+    needs: [prepare, patch]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install openpyxl
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: patch-*
+          path: output
+          merge-multiple: true
+      - name: Previous e-mail ledger (re-runs must not send the summary twice)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: email-ledger-summary
+          path: output
+      - name: Consolidated reports
+        env:
+          INPUT_LEVEL: ${{ inputs.level }}
+        run: python3 scripts/reports.py consolidate --output output ${INPUT_LEVEL:+--level "$INPUT_LEVEL"}
+      - name: E-mail managers and leads
+        if: env.SEND_EMAILS == 'true'
+        env:
+          ACS_HOST: ${{ secrets.ACS_HOST }}
+          ACS_KEY: ${{ secrets.ACS_KEY }}
+          ACS_FROM: ${{ secrets.ACS_FROM }}
+        run: python3 scripts/notify.py --ledger output/email-ledger.json summary --output output
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            cat output/summary/All-repo-auto-patch-update-summery-*.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: patch-summary
+          path: |
+            output/summary/
+            output/artifacts/
+          retention-days: 90
+          overwrite: true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: email-ledger-summary
+          path: output/email-ledger.json
+          if-no-files-found: ignore
+          overwrite: true

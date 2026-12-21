@@ -1,0 +1,15 @@
+{
+  "subject_prefix": "[Auto Patch]",
+  "manager_to": ["consumerx_lead@accenture.com"],
+  "all_mail_cc": [
+    "delivery-manager@acme.example",
+    "platform-lead@acme.example",
+    "stakeholders@acme.example"
+  ],
+  "reply_to": [],
+  "send_repository_emails": true,
+  "send_failure_emails": true,
+  "send_summary_email": true,
+  "send_deployment_emails": true,
+  "deployment_cc": ["release-mgmt@acme.example"]
+}

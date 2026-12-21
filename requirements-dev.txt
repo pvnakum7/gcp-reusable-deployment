@@ -1,0 +1,5 @@
+pytest>=8
+openpyxl>=3.1
+flask>=3
+yamllint>=1.35
+shellcheck-py>=0.10

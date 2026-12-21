@@ -1,0 +1,302 @@
+# Reusable dependency update pipeline.
+#
+# Runs tools/dep-update/dep-update.sh against the calling repository (every application in it,
+# including nested folders and mixed-technology monorepos), commits the result to a dedicated
+# branch created from the default branch (main/master), pushes it, and creates or updates ONE pull
+# request. The PR then goes through the repository's normal checks (build, tests, the deploy
+# workflow's validate mode). Nothing is ever pushed to main/master directly.
+#
+# Idempotent: the patch branch is rebuilt from the base branch on every run and force-pushed,
+# so re-runs never stack commits or open duplicate pull requests.
+name: reusable-dependency-update
+
+on:
+  workflow_call:
+    inputs:
+      central_repository:
+        description: owner/name of the central deployment platform repository
+        type: string
+        required: true
+      central_ref:
+        type: string
+        default: main
+      level:
+        description: patch | minor | major
+        type: string
+        default: minor
+      apply:
+        description: false = dry run (report only, no branch, no PR)
+        type: boolean
+        default: true
+      patch_branch:
+        description: branch that receives the updates
+        type: string
+        default: security_version_fix_patch
+      base_branch:
+        description: branch to update from; empty = the repository default branch
+        type: string
+        default: ""
+      only:
+        description: node,python,maven,dotnet (empty = all)
+        type: string
+        default: ""
+      include:
+        description: application folder globs to include (comma separated)
+        type: string
+        default: ""
+      exclude:
+        description: application folder globs to exclude
+        type: string
+        default: ""
+      exclude_deps:
+        description: dependency names/globs never to update
+        type: string
+        default: ""
+      run_tests:
+        description: run each application's tests in the sandbox before accepting its updates
+        type: boolean
+        default: false
+      allow_framework_major:
+        type: boolean
+        default: false
+      reviewers:
+        description: comma separated GitHub users to request review from
+        type: string
+        default: ""
+      labels:
+        description: comma separated labels for the pull request (must exist)
+        type: string
+        default: ""
+      node_version:
+        type: string
+        default: "20"
+      python_version:
+        type: string
+        default: "3.12"
+      java_version:
+        type: string
+        default: "17"
+      dotnet_version:
+        type: string
+        default: "8.0.x"
+    secrets:
+      CDP_APP_ID:
+        description: GitHub App (contents:write, pull-requests:write) - pushes made with it trigger the PR checks
+        required: false
+      CDP_APP_PRIVATE_KEY:
+        required: false
+      CDP_CENTRAL_READ_TOKEN:
+        required: false
+    outputs:
+      status:
+        value: ${{ jobs.update.outputs.status }}
+      pr_url:
+        value: ${{ jobs.update.outputs.pr_url }}
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Dependency updates (${{ inputs.level }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: dep-update-${{ github.repository }}-${{ inputs.patch_branch }}
+      cancel-in-progress: false
+    env:
+      HAS_APP: ${{ secrets.CDP_APP_ID != '' && secrets.CDP_APP_PRIVATE_KEY != '' }}
+    outputs:
+      status: ${{ steps.run.outputs.status }}
+      pr_url: ${{ steps.pr.outputs.pr_url }}
+    steps:
+      - name: GitHub App token
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Resolve base branch
+        id: base
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          BASE: ${{ inputs.base_branch }}
+        run: |
+          if [ -z "$BASE" ]; then
+            BASE="$(gh api "repos/${GITHUB_REPOSITORY}" --jq .default_branch)"
+          fi
+          case "$BASE" in
+            main|master) ;;
+            *) echo "::error::dependency updates are generated from main/master only (got '$BASE')"; exit 1 ;;
+          esac
+          echo "branch=$BASE" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout application repository (${{ steps.base.outputs.branch }})
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.branch }}
+          fetch-depth: 0
+          token: ${{ steps.app.outputs.token || github.token }}
+
+      - name: Checkout central platform
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.central_repository }}
+          ref: ${{ inputs.central_ref }}
+          path: .cdp
+          token: ${{ steps.app.outputs.token || secrets.CDP_CENTRAL_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Keep the central checkout out of the scan
+        run: echo "/.cdp/" >> .git/info/exclude
+
+      - name: Detect applications
+        id: detect
+        env:
+          ONLY: ${{ inputs.only }}
+          INCLUDE: ${{ inputs.include }}
+          EXCLUDE: ${{ inputs.exclude }}
+        run: |
+          EXCL="${EXCLUDE:+$EXCLUDE,}.cdp,.cdp/*"
+          bash .cdp/tools/dep-update/dep-update.sh --list ${ONLY:+--only "$ONLY"} ${INCLUDE:+--include "$INCLUDE"} \
+            --exclude "$EXCL" . > "$RUNNER_TEMP/apps.json"
+          python3 - "$RUNNER_TEMP/apps.json" <<'PY' >> "$GITHUB_OUTPUT"
+          import json, sys
+          apps = json.load(open(sys.argv[1]))["apps"]
+          pms = {a["package_manager"] for a in apps}
+          groups = {a["tech_group"] for a in apps}
+          print("count=%d" % len(apps))
+          for k, v in (("node", "node" in groups), ("pnpm", "pnpm" in pms), ("yarn", bool(pms & {"yarn", "yarn-berry"})),
+                       ("python", "python" in groups), ("poetry", "poetry" in pms), ("uv", "uv" in pms),
+                       ("maven", "maven" in groups), ("dotnet", "dotnet" in groups)):
+              print("%s=%s" % (k, "true" if v else "false"))
+          PY
+          cat "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        if: steps.detect.outputs.node == 'true'
+        with:
+          node-version: ${{ inputs.node_version }}
+      - name: Enable pnpm / Yarn (corepack)
+        if: steps.detect.outputs.pnpm == 'true' || steps.detect.outputs.yarn == 'true'
+        run: corepack enable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python_version }}
+      - name: Install Poetry / uv
+        if: steps.detect.outputs.poetry == 'true' || steps.detect.outputs.uv == 'true'
+        env:
+          NEED_POETRY: ${{ steps.detect.outputs.poetry }}
+          NEED_UV: ${{ steps.detect.outputs.uv }}
+        run: |
+          [ "$NEED_POETRY" = true ] && pipx install poetry
+          [ "$NEED_UV" = true ] && pipx install uv
+          true
+      - uses: actions/setup-java@v4
+        if: steps.detect.outputs.maven == 'true'
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+          cache: maven
+      - uses: actions/setup-dotnet@v4
+        if: steps.detect.outputs.dotnet == 'true'
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: Run dep-update.sh
+        id: run
+        if: steps.detect.outputs.count != '0'
+        env:
+          LEVEL: ${{ inputs.level }}
+          APPLY: ${{ inputs.apply }}
+          BRANCH: ${{ inputs.patch_branch }}
+          ONLY: ${{ inputs.only }}
+          INCLUDE: ${{ inputs.include }}
+          EXCLUDE: ${{ inputs.exclude }}
+          EXCLUDE_DEPS: ${{ inputs.exclude_deps }}
+          RUN_TESTS: ${{ inputs.run_tests }}
+          FW_MAJOR: ${{ inputs.allow_framework_major }}
+          BASE: ${{ steps.base.outputs.branch }}
+        run: |
+          git config user.name "dependency-update[bot]"
+          git config user.email "dependency-update[bot]@users.noreply.github.com"
+          args=(--level "$LEVEL" --report-dir "$RUNNER_TEMP/dep-report" --exclude "${EXCLUDE:+$EXCLUDE,}.cdp,.cdp/*")
+          [ -n "$ONLY" ] && args+=(--only "$ONLY")
+          [ -n "$INCLUDE" ] && args+=(--include "$INCLUDE")
+          [ -n "$EXCLUDE_DEPS" ] && args+=(--exclude-deps "$EXCLUDE_DEPS")
+          [ "$RUN_TESTS" = true ] && args+=(--test)
+          [ "$FW_MAJOR" = true ] && args+=(--allow-framework-major)
+          if [ "$APPLY" = true ]; then
+            args+=(--apply --branch "$BRANCH" --commit --commit-message "chore(deps): ${LEVEL} dependency updates")
+          fi
+          set +e
+          bash .cdp/tools/dep-update/dep-update.sh "${args[@]}" .
+          rc=$?
+          set -e
+          summary_json="$RUNNER_TEMP/dep-report/summary.json"
+          status=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["run"]["overall"])' "$summary_json" 2>/dev/null || echo ERROR)
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          if [ "$APPLY" = true ] && [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] && \
+             [ "$(git rev-list --count "origin/${BASE}..HEAD")" -gt 0 ]; then
+            echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_changes=false" >> "$GITHUB_OUTPUT"
+          fi
+          cat "$RUNNER_TEMP/dep-report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          # exit code 2 = usage/prerequisite error: fail the job. Exit 1 (some updates failed) still opens the PR.
+          [ "$rc" -ne 2 ]
+
+      - name: Push patch branch
+        if: steps.run.outputs.has_changes == 'true'
+        env:
+          BRANCH: ${{ inputs.patch_branch }}
+        run: git push --force-with-lease origin "HEAD:refs/heads/${BRANCH}"
+
+      - name: Create or update pull request
+        id: pr
+        if: steps.run.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token || github.token }}
+          BRANCH: ${{ inputs.patch_branch }}
+          BASE: ${{ steps.base.outputs.branch }}
+          LEVEL: ${{ inputs.level }}
+          REVIEWERS: ${{ inputs.reviewers }}
+          LABELS: ${{ inputs.labels }}
+        run: |
+          body="$RUNNER_TEMP/pr-body.md"
+          {
+            echo "Automated **${LEVEL}** dependency updates generated by \`tools/dep-update/dep-update.sh\` from \`${BASE}\`."
+            echo ""
+            echo "Every change was resolved by the application's own package manager in a sandbox; only existing"
+            echo "manifest and lock files were changed. Failed or incompatible updates are listed and were left unchanged."
+            echo ""
+            head -c 60000 "$RUNNER_TEMP/dep-report/summary.md"
+            echo ""
+            echo "_Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}_"
+          } > "$body"
+          existing="$(gh pr list --head "$BRANCH" --base "$BASE" --state open --json url --jq '.[0].url')"
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --body-file "$body" --title "chore(deps): ${LEVEL} dependency updates"
+            url="$existing"
+          else
+            url="$(gh pr create --head "$BRANCH" --base "$BASE" --title "chore(deps): ${LEVEL} dependency updates" --body-file "$body")"
+          fi
+          if [ -n "$REVIEWERS" ]; then gh pr edit "$url" --add-reviewer "$REVIEWERS" || echo "::warning::could not add reviewers"; fi
+          if [ -n "$LABELS" ]; then gh pr edit "$url" --add-label "$LABELS" || echo "::warning::could not add labels"; fi
+          echo "pr_url=$url" >> "$GITHUB_OUTPUT"
+          echo "Pull request: $url" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload reports
+        if: always() && steps.run.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dependency-update-report-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dep-report
+          retention-days: 90

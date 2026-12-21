@@ -1,0 +1,75 @@
+# CI for the central repository: config validation, lint, unit tests, and the two end-to-end suites
+# (multi-repository patch pipeline with mocked GitHub/ACS, and the dependency updater with real package managers).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/patch_config.py validate
+      - run: python3 deploy/validate_sheet.py config/deploy-targets.csv
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install yamllint shellcheck-py
+      - name: shellcheck
+        run: |
+          shellcheck -x deploy/*.sh deploy/lib/*.sh infra/gcp/*.sh
+          shellcheck -S warning -x scripts/*.sh scripts/lib/*.sh tests/e2e/*.sh tools/dep-update/*.sh tools/dep-update/src/*.sh tools/dep-update/tests/*.sh
+      - run: yamllint -c .yamllint.yml .github templates
+      - name: actionlint (official image)
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:latest -color
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          corepack enable
+          pipx install poetry
+          pipx install uv
+          pip install -r requirements-dev.txt
+      - name: Generated dep-update.sh is up to date
+        run: |
+          bash tools/dep-update/src/build.sh "$RUNNER_TEMP/dep-update.sh"
+          cmp "$RUNNER_TEMP/dep-update.sh" tools/dep-update/dep-update.sh
+      - name: Patch pipeline end-to-end (local git remotes, gh stub, ACS mock)
+        run: bash tests/e2e/run-e2e.sh
+      - name: Dependency updater end-to-end
+        run: bash tools/dep-update/tests/run-tests.sh tools/dep-update/dep-update.sh

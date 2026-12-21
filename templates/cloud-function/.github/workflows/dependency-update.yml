@@ -1,0 +1,37 @@
+# Weekly dependency updates through the central platform: opens/updates ONE pull request from the
+# security_version_fix_patch branch against main/master. Run it manually for a dry run or another level.
+name: dependency-update
+
+on:
+  schedule:
+    - cron: "17 3 * * 1"   # Mondays 03:17 UTC
+  workflow_dispatch:
+    inputs:
+      level:
+        description: patch | minor | major
+        type: choice
+        options: [patch, minor, major]
+        default: minor
+      apply:
+        description: create/update the pull request (false = dry run report only)
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    uses: acme-org/central-patch-deploy/.github/workflows/reusable-dependency-update.yml@main
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      central_repository: acme-org/central-patch-deploy
+      level: ${{ inputs.level || 'minor' }}
+      apply: ${{ github.event_name == 'schedule' || inputs.apply }}
+      patch_branch: security_version_fix_patch
+      run_tests: true
+    secrets:
+      CDP_APP_ID: ${{ secrets.CDP_APP_ID }}
+      CDP_APP_PRIVATE_KEY: ${{ secrets.CDP_APP_PRIVATE_KEY }}

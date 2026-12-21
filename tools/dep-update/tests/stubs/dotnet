@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Test double for the .NET CLI: restore, list package --outdated --format json, test."""
+import json, os, re, sys
+args = sys.argv[1:]
+open(os.environ.get("STUB_LOG", "/dev/null"), "a").write("dotnet " + " ".join(args) + "\n")
+CATALOG = {  # id -> (highest-patch, highest-minor, latest)
+    "Newtonsoft.Json": ("12.0.3", "12.0.3", "13.0.3"),
+    "Serilog": ("2.10.0", "2.12.0", "4.2.0"),
+    "Polly": ("7.2.4", "7.2.4", "8.5.0"),
+    "Dapper": ("2.0.151", "2.1.35", "2.1.35"),
+}
+def refs(proj):
+    d = os.path.dirname(os.path.abspath(proj))
+    text = open(proj).read()
+    out = {}
+    cpm = None
+    p = d
+    while p != "/":
+        if os.path.exists(os.path.join(p, "Directory.Packages.props")):
+            cpm = open(os.path.join(p, "Directory.Packages.props")).read(); break
+        p = os.path.dirname(p)
+    for m in re.finditer(r'<PackageReference Include="([^"]+)"(?: Version="([^"]+)")?\s*/?>(?:\s*<Version>([^<]+)</Version>)?', text):
+        v = m.group(2) or m.group(3)
+        if not v and cpm:
+            vm = re.search(r'<PackageVersion Include="%s" Version="([^"]+)"' % re.escape(m.group(1)), cpm)
+            v = vm.group(1) if vm else None
+        out[m.group(1)] = v
+    return out
+if args and args[0] == "restore":
+    proj = args[1]
+    rule = os.environ.get("STUB_DOTNET_FAIL", "")  # "Pkg=Version": restore fails unless Pkg stays at Version
+    if rule:
+        pkg, keep = rule.split("=", 1)
+        v = refs(proj).get(pkg)
+        if v and v != keep:
+            print("error NU1107: Version conflict detected for %s %s (incompatible with net8.0)" % (pkg, v)); sys.exit(1)
+    print("  Restored %s" % proj); sys.exit(0)
+if args[:1] == ["list"] and "--outdated" in args:
+    proj = args[1]
+    idx = 0 if "--highest-patch" in args else (1 if "--highest-minor" in args else 2)
+    pkgs = []
+    for k, v in refs(proj).items():
+        if k in CATALOG and v and CATALOG[k][idx] != v:
+            pkgs.append({"id": k, "requestedVersion": v, "resolvedVersion": v, "latestVersion": CATALOG[k][idx]})
+    print(json.dumps({"version": 1, "parameters": " ".join(args), "projects": [{"path": os.path.abspath(proj),
+          "frameworks": [{"framework": "net8.0", "topLevelPackages": pkgs}]}]}, indent=2))
+    sys.exit(0)
+if args[:1] == ["test"]:
+    print("Passed!"); sys.exit(0)
+print("stub: unsupported dotnet call", args); sys.exit(1)

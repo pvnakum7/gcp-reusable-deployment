@@ -1,0 +1,356 @@
+# Reusable deployment pipeline for GCP serverless workloads:
+#   cloud_run         container image built from the repository Dockerfile -> Artifact Registry -> Cloud Run
+#   cloud_run_source  serverless app deployed from source (Cloud Build + buildpacks, no Dockerfile needed)
+#   cloud_function    Cloud Functions 2nd gen (HTTP, Pub/Sub or Cloud Storage trigger)
+#
+# Called from every application repository (see templates/*/.github/workflows/deploy.yml).
+# The target (environment, project, region, service, WIF identity, New Relic, health gate)
+# is resolved from config/deploy-targets.csv in THIS central repository, never from the
+# application repository, so an app team cannot redirect a deployment to another project.
+#
+# Flow: resolve -> build & test -> [approval via GitHub Environment] -> deploy ->
+#       smoke + New Relic health gate -> auto rollback on failure -> report.
+name: reusable-deploy
+
+on:
+  workflow_call:
+    inputs:
+      central_repository:
+        description: owner/name of the central deployment platform repository
+        type: string
+        required: true
+      central_ref:
+        description: branch/tag of the central repository to use (pin a tag for stability)
+        type: string
+        default: main
+      app_name:
+        description: choose one target when the repository/branch matches several rows
+        type: string
+        default: ""
+      source_dir:
+        description: build context (Cloud Run) or function source directory
+        type: string
+        default: "."
+      dockerfile:
+        description: Dockerfile path relative to source_dir (Cloud Run)
+        type: string
+        default: Dockerfile
+      build_args:
+        description: docker build args "K=V;K2=V2" (no secrets)
+        type: string
+        default: ""
+      node_version:
+        description: set to install Node.js before tests (e.g. "20")
+        type: string
+        default: ""
+      python_version:
+        description: set to install Python before tests (e.g. "3.12")
+        type: string
+        default: ""
+      test_command:
+        description: command that installs dependencies and runs unit tests; empty = skip
+        type: string
+        default: ""
+      dry_run:
+        description: resolve and print every gcloud/docker command without executing it
+        type: boolean
+        default: false
+    secrets:
+      NEW_RELIC_API_KEY:
+        description: New Relic USER key for NerdGraph (environment secret recommended)
+        required: false
+      ACS_HOST:
+        description: Azure Communication Services endpoint (deployment e-mail); optional
+        required: false
+      ACS_KEY:
+        description: Azure Communication Services access key; optional
+        required: false
+      ACS_FROM:
+        description: verified sender address, e.g. DoNotReply@<domain>; optional
+        required: false
+      CDP_APP_ID:
+        description: GitHub App id used to read the private central repository
+        required: false
+      CDP_APP_PRIVATE_KEY:
+        description: GitHub App private key
+        required: false
+      CDP_CENTRAL_READ_TOKEN:
+        description: alternative to the GitHub App - fine-grained PAT with read access to the central repo
+        required: false
+    outputs:
+      status:
+        description: SUCCEEDED | FAILED | ROLLED_BACK | CANCELLED | SKIPPED
+        value: ${{ jobs.deploy.outputs.final_status || 'SKIPPED' }}
+      revision:
+        value: ${{ jobs.deploy.outputs.revision }}
+      service_url:
+        value: ${{ jobs.deploy.outputs.service_url }}
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve target
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      HAS_APP: ${{ secrets.CDP_APP_ID != '' && secrets.CDP_APP_PRIVATE_KEY != '' }}
+    outputs:
+      matched: ${{ steps.target.outputs.matched }}
+      mode: ${{ steps.target.outputs.mode }}
+      reason: ${{ steps.target.outputs.reason }}
+      app_name: ${{ steps.target.outputs.app_name }}
+      environment: ${{ steps.target.outputs.environment }}
+      github_environment: ${{ steps.target.outputs.github_environment }}
+      deployment_type: ${{ steps.target.outputs.deployment_type }}
+      concurrency_key: ${{ steps.target.outputs.concurrency_key }}
+      central_sha: ${{ steps.central.outputs.sha }}
+    steps:
+      - name: GitHub App token for the central repository
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout central platform
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.central_repository }}
+          ref: ${{ inputs.central_ref }}
+          path: .cdp
+          token: ${{ steps.app.outputs.token || secrets.CDP_CENTRAL_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Pin central revision
+        id: central
+        run: echo "sha=$(git -C .cdp rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve deployment target from deploy targets sheet
+        id: target
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: python3 .cdp/deploy/resolve_target.py --sheet .cdp/config/deploy-targets.csv --app-name "$APP_NAME" --github-output
+
+  build:
+    name: Build & test
+    needs: resolve
+    if: needs.resolve.outputs.matched == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        if: inputs.node_version != ''
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - uses: actions/setup-python@v5
+        if: inputs.python_version != ''
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Unit tests
+        if: inputs.test_command != ''
+        working-directory: ${{ inputs.source_dir }}
+        env:
+          TEST_COMMAND: ${{ inputs.test_command }}
+        run: bash -eo pipefail -c "$TEST_COMMAND"
+
+      - name: Verify container builds (pull requests)
+        if: needs.resolve.outputs.deployment_type == 'cloud_run' && needs.resolve.outputs.mode == 'validate'
+        env:
+          SRC: ${{ inputs.source_dir }}
+          DF: ${{ inputs.dockerfile }}
+        run: docker build -f "$SRC/$DF" -t "validate:${GITHUB_SHA}" "$SRC"
+
+  deploy:
+    name: Deploy ${{ needs.resolve.outputs.app_name }} to ${{ needs.resolve.outputs.environment }}
+    needs: [resolve, build]
+    if: needs.resolve.outputs.matched == 'true' && needs.resolve.outputs.mode == 'deploy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Required reviewers / wait timers / branch policies on this GitHub Environment are the approval gate.
+    environment:
+      name: ${{ needs.resolve.outputs.github_environment }}
+      url: ${{ steps.deploy.outputs.service_url }}
+    # Never run two deployments of the same service at once; queue instead of cancelling.
+    concurrency:
+      group: ${{ needs.resolve.outputs.concurrency_key }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_APP: ${{ secrets.CDP_APP_ID != '' && secrets.CDP_APP_PRIVATE_KEY != '' }}
+      CDP_TARGET_ENV: ${{ github.workspace }}/target.env
+      CDP_DRY_RUN: ${{ inputs.dry_run }}
+    outputs:
+      final_status: ${{ steps.final.outputs.final_status }}
+      revision: ${{ steps.deploy.outputs.revision }}
+      service_url: ${{ steps.deploy.outputs.service_url }}
+    steps:
+      - name: GitHub App token for the central repository
+        id: app
+        if: env.HAS_APP == 'true'
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CDP_APP_ID }}
+          private-key: ${{ secrets.CDP_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+
+      - name: Checkout application
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Checkout central platform (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.central_repository }}
+          ref: ${{ needs.resolve.outputs.central_sha }}
+          path: .cdp
+          token: ${{ steps.app.outputs.token || secrets.CDP_CENTRAL_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Load target
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        run: |
+          python3 .cdp/deploy/resolve_target.py --sheet .cdp/config/deploy-targets.csv \
+            --app-name "$APP_NAME" --env-file "$CDP_TARGET_ENV" > /dev/null
+          # shellcheck disable=SC1090
+          . "$CDP_TARGET_ENV"
+          {
+            echo "WIF_PROVIDER=$CDP_WIF_PROVIDER"
+            echo "DEPLOYER_SA=$CDP_DEPLOYER_SERVICE_ACCOUNT"
+            echo "TARGET_TYPE=$CDP_DEPLOYMENT_TYPE"
+            echo "AUTO_ROLLBACK=$CDP_AUTO_ROLLBACK"
+            echo "SMOKE_PATH=$CDP_SMOKE_PATH"
+          } >> "$GITHUB_ENV"
+
+      - name: Report start
+        continue-on-error: true
+        run: python3 .cdp/deploy/report.py --phase start
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        id: auth
+        if: inputs.dry_run != true
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+
+      - name: Set up gcloud
+        if: inputs.dry_run != true
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Deploy
+        id: deploy
+        env:
+          SOURCE_DIR: ${{ inputs.source_dir }}
+          DOCKERFILE: ${{ inputs.dockerfile }}
+          BUILD_ARGS: ${{ inputs.build_args }}
+        run: |
+          case "$TARGET_TYPE" in
+            cloud_run) bash .cdp/deploy/deploy-cloud-run.sh ;;
+            cloud_run_source) bash .cdp/deploy/deploy-cloud-run-source.sh ;;
+            cloud_function) bash .cdp/deploy/deploy-cloud-function.sh ;;
+            *) echo "::error::unsupported deployment_type $TARGET_TYPE"; exit 1 ;;
+          esac
+
+      - name: Identity token for smoke test
+        id: idtoken
+        if: success() && env.SMOKE_PATH != '' && inputs.dry_run != true
+        continue-on-error: true
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER_SA }}
+          token_format: id_token
+          id_token_audience: ${{ steps.deploy.outputs.service_url }}
+          id_token_include_email: true
+
+      - name: Post-deployment health gate (smoke + New Relic)
+        id: health
+        if: success()
+        env:
+          SERVICE_URL: ${{ steps.deploy.outputs.service_url }}
+          ID_TOKEN: ${{ steps.idtoken.outputs.id_token }}
+          NEW_RELIC_API_KEY: ${{ secrets.NEW_RELIC_API_KEY }}
+          NEW_RELIC_REGION: ${{ vars.NEW_RELIC_REGION || 'US' }}
+        run: python3 .cdp/deploy/health_gate.py
+
+      - name: Automatic rollback
+        id: rollback
+        if: >-
+          failure() && env.AUTO_ROLLBACK == 'true' &&
+          steps.deploy.outputs.previous_revision != '' &&
+          (steps.deploy.outcome == 'failure' || steps.health.outcome == 'failure')
+        env:
+          ROLLBACK_REVISION: ${{ steps.deploy.outputs.previous_revision }}
+        run: bash .cdp/deploy/rollback.sh
+
+      - name: Report result
+        id: final
+        if: always()
+        continue-on-error: true
+        env:
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          HEALTH_OUTCOME: ${{ steps.health.outcome }}
+          ROLLBACK_OUTCOME: ${{ steps.rollback.outcome }}
+          PREVIOUS_REVISION: ${{ steps.deploy.outputs.previous_revision }}
+          NEW_REVISION: ${{ steps.deploy.outputs.revision }}
+          SERVICE_URL: ${{ steps.deploy.outputs.service_url }}
+          IMAGE: ${{ steps.deploy.outputs.image }}
+          HEALTH_MESSAGE: ${{ steps.health.outputs.health_message }}
+        run: python3 .cdp/deploy/report.py --phase finish
+
+      - name: E-mail notification (Azure Communication Services)
+        if: always() && steps.final.outcome != 'skipped'
+        continue-on-error: true
+        env:
+          ACS_HOST: ${{ secrets.ACS_HOST }}
+          ACS_KEY: ${{ secrets.ACS_KEY }}
+          ACS_FROM: ${{ secrets.ACS_FROM }}
+        run: |
+          if [ -z "$ACS_HOST" ]; then echo "ACS_HOST not set - no deployment e-mail"; exit 0; fi
+          python3 .cdp/scripts/notify.py --email-config .cdp/config/email-config.json --ledger "$RUNNER_TEMP/email-ledger.json" \
+            deployment --record deployment-record.json --target "$CDP_TARGET_ENV" --health health.json
+
+      - name: Upload deployment record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment-record-${{ needs.resolve.outputs.app_name }}-${{ needs.resolve.outputs.environment }}-${{ github.run_attempt }}
+          path: |
+            deployment-record.json
+            health.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: Summary
+        if: always()
+        env:
+          FINAL: ${{ steps.final.outputs.final_status }}
+          REV: ${{ steps.deploy.outputs.revision }}
+          PREV: ${{ steps.deploy.outputs.previous_revision }}
+          URL: ${{ steps.deploy.outputs.service_url }}
+          HEALTH: ${{ steps.health.outputs.health_status }}
+        run: |
+          {
+            echo "### Deployment result: **${FINAL:-UNKNOWN}**"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| New revision | \`${REV:-n/a}\` |"
+            echo "| Previous revision | \`${PREV:-n/a}\` |"
+            echo "| URL | ${URL:-n/a} |"
+            echo "| New Relic health | ${HEALTH:-n/a} |"
+          } >> "$GITHUB_STEP_SUMMARY"

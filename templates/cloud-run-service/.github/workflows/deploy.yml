@@ -1,0 +1,42 @@
+# Deploys this repository through the central deployment platform.
+# The target environment / project / region is decided by the central management sheet:
+#   develop    -> non-production
+#   main       -> production (after GitHub Environment approval)
+#   pull_request -> build & test only
+name: deploy
+
+on:
+  push:
+    branches: [main, develop, "release/**"]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: print gcloud/docker commands without executing them
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write   # required for Workload Identity Federation
+
+jobs:
+  deploy:
+    # Replace acme-org/central-patch-deploy with your central repository; pin a tag (e.g. @v1) for stability.
+    uses: acme-org/central-patch-deploy/.github/workflows/reusable-deploy.yml@main
+    with:
+      central_repository: acme-org/central-patch-deploy
+      central_ref: main
+      source_dir: .
+      dockerfile: Dockerfile
+      node_version: "20"
+      test_command: npm ci && npm test
+      dry_run: ${{ inputs.dry_run || false }}
+    secrets:
+      NEW_RELIC_API_KEY: ${{ secrets.NEW_RELIC_API_KEY }}
+      ACS_HOST: ${{ secrets.ACS_HOST }}
+      ACS_KEY: ${{ secrets.ACS_KEY }}
+      ACS_FROM: ${{ secrets.ACS_FROM }}
+      CDP_APP_ID: ${{ secrets.CDP_APP_ID }}
+      CDP_APP_PRIVATE_KEY: ${{ secrets.CDP_APP_PRIVATE_KEY }}
